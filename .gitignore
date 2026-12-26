@@ -1,0 +1,5 @@
+# Ignore downloaded torrents, resume caches, and session files
+*.resume
+.*.resume
+*.torrent
+*.session
