@@ -83,6 +83,7 @@ FIRST_LAST=0        # Prioritize first & last pieces of each file (video preview
 PRIORITY_SPEC=""    # e.g. "0:high,2:low,*.srt:high"
 TEMP_DIR=""         # Incomplete download directory (moved to OUT_DIR on 100%)
 ON_COMPLETE_CMD=""  # Shell command hook run on 100% completion
+TLS_INSECURE=0      # 0 = verify TLS certs + SNI (default), 1 = allow self-signed (--insecure / -k)
 SESSION_FILE=""     # Multi-torrent session state file for persistence/restore
 ENABLE_DHT=1
 ENABLE_PEX=1
@@ -1769,12 +1770,21 @@ tracker_announce_http() {
     if (( is_https )); then
         timeout 12 bash -c '
             req=$(printf "GET %s HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: SHaring/%s\r\nAccept: */*\r\nConnection: close\r\n\r\n" "$3" "$1" "$2" "$4")
+            sni_opt=""; [[ ! "$1" =~ ^[0-9.:a-fA-F]+$ ]] && sni_opt=",snihost=$1"
             if command -v socat >/dev/null 2>&1; then
-                printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=0" 2>/dev/null > "$5"
+                if (( $6 )); then
+                    printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=0${sni_opt}" 2>/dev/null > "$5"
+                else
+                    printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=1${sni_opt}" 2>/dev/null > "$5"
+                fi
             else
-                printf "%s" "$req" | openssl s_client -quiet -ign_eof -connect "$1:$2" 2>/dev/null > "$5"
+                if (( $6 )); then
+                    printf "%s" "$req" | openssl s_client -quiet -ign_eof -servername "$1" -connect "$1:$2" 2>/dev/null > "$5"
+                else
+                    printf "%s" "$req" | openssl s_client -quiet -ign_eof -verify_return_error -servername "$1" -connect "$1:$2" 2>/dev/null > "$5"
+                fi
             fi
-        ' _ "$host" "$port" "$query" "$VERSION" "$resp_file" 2>/dev/null || true
+        ' _ "$host" "$port" "$query" "$VERSION" "$resp_file" "$TLS_INSECURE" 2>/dev/null || true
         [[ ! -s "$resp_file" ]] && { rm -f "$resp_file"; return 1; }
     else
         if ! timeout 10 bash -c '
@@ -2112,12 +2122,21 @@ http_range_fetch() {
     if (( is_https )); then
         timeout 15 bash -c '
             req=$(printf "GET %s HTTP/1.1\r\nHost: %s:%s\r\nRange: bytes=%s-%s\r\nUser-Agent: SHaring/%s\r\nConnection: close\r\n\r\n" "$3" "$1" "$2" "$4" "$5" "$6")
+            sni_opt=""; [[ ! "$1" =~ ^[0-9.:a-fA-F]+$ ]] && sni_opt=",snihost=$1"
             if command -v socat >/dev/null 2>&1; then
-                printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=0" 2>/dev/null > "$7"
+                if (( $8 )); then
+                    printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=0${sni_opt}" 2>/dev/null > "$7"
+                else
+                    printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=1${sni_opt}" 2>/dev/null > "$7"
+                fi
             else
-                printf "%s" "$req" | openssl s_client -quiet -ign_eof -connect "$1:$2" 2>/dev/null > "$7"
+                if (( $8 )); then
+                    printf "%s" "$req" | openssl s_client -quiet -ign_eof -servername "$1" -connect "$1:$2" 2>/dev/null > "$7"
+                else
+                    printf "%s" "$req" | openssl s_client -quiet -ign_eof -verify_return_error -servername "$1" -connect "$1:$2" 2>/dev/null > "$7"
+                fi
             fi
-        ' _ "$host" "$port" "$path" "$r_start" "$r_end" "$VERSION" "$raw_resp" 2>/dev/null || true
+        ' _ "$host" "$port" "$path" "$r_start" "$r_end" "$VERSION" "$raw_resp" "$TLS_INSECURE" 2>/dev/null || true
         [[ ! -s "$raw_resp" ]] && { rm -f "$raw_resp"; return 1; }
     else
         if ! timeout 15 bash -c '
@@ -4488,9 +4507,15 @@ run_scrape() {
         if (( is_https )); then
             timeout 8 bash -c '
                 req=$(printf "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n" "$3" "$1" "$2")
-                if command -v socat >/dev/null 2>&1; then printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=0" 2>/dev/null > "$4"
-                else printf "%s" "$req" | openssl s_client -quiet -ign_eof -connect "$1:$2" 2>/dev/null > "$4"; fi
-            ' _ "$host" "$port" "$path" "$rf" 2>/dev/null || true
+                sni_opt=""; [[ ! "$1" =~ ^[0-9.:a-fA-F]+$ ]] && sni_opt=",snihost=$1"
+                if command -v socat >/dev/null 2>&1; then
+                    if (( $5 )); then printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=0${sni_opt}" 2>/dev/null > "$4"
+                    else printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=1${sni_opt}" 2>/dev/null > "$4"; fi
+                else
+                    if (( $5 )); then printf "%s" "$req" | openssl s_client -quiet -ign_eof -servername "$1" -connect "$1:$2" 2>/dev/null > "$4"
+                    else printf "%s" "$req" | openssl s_client -quiet -ign_eof -verify_return_error -servername "$1" -connect "$1:$2" 2>/dev/null > "$4"; fi
+                fi
+            ' _ "$host" "$port" "$path" "$rf" "$TLS_INSECURE" 2>/dev/null || true
         else
             timeout 8 bash -c '
                 exec 3<>"/dev/tcp/$1/$2" 2>/dev/null || exit 1
@@ -6075,6 +6100,7 @@ run_multi_session() {
         (( ENABLE_UTP )) && args+=(--utp)
         (( UTP_ONLY )) && args+=(--utp-only)
         (( VERBOSE )) && args+=(-v)
+        (( TLS_INSECURE )) && args+=(--insecure)
         [[ "$ENCRYPT_MODE" != "off" ]] && args+=(--encrypt "$ENCRYPT_MODE")
         [[ -n "$SELECT_FILTER" ]] && args+=(--select "$SELECT_FILTER")
         [[ -n "$IPFILTER_FILE" ]] && args+=(--ipfilter "$IPFILTER_FILE")
@@ -6906,6 +6932,7 @@ Options:
   --temp-dir DIR           Download incomplete files into DIR, move to --dir on 100%
   --on-complete CMD        Run shell hook on completion (env: SHARING_NAME/HASH/DIR/SIZE)
   --encrypt [MODE]         MSE/PE: off | allow (default) | prefer | require | rc4
+  -k, --insecure           Skip TLS certificate verification for HTTPS trackers/WebSeeds
   --max-dl KBPS            Limit download speed in KiB/s (0 = unlimited)
   --max-ul KBPS            Limit upload speed in KiB/s (0 = unlimited)
   --max-uploads N          Tit-for-Tat upload slots + optimistic unchoke (default: $MAX_UPLOADS, 0=unlimited)
@@ -6991,6 +7018,7 @@ main() {
                 else
                     ENCRYPT_MODE="prefer"; shift
                 fi ;;
+            -k|--insecure)   TLS_INSECURE=1; shift ;;
             -s|--sequential) SEQUENTIAL=1; shift ;;
             --seed)          SEED_AFTER=1; shift ;;
             --no-seed)       SEED_AFTER=0; shift ;;
