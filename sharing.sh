@@ -158,6 +158,8 @@ INFO_RAW_SIZE=0
 TORRENT_NAME=""
 PIECE_LENGTH=0
 TOTAL_LENGTH=0
+REAL_TOTAL_LENGTH=0
+REAL_NUM_FILES=0
 NUM_PIECES=0
 WANTED_PIECES=0
 PIECES_HEX=""
@@ -780,6 +782,9 @@ benc_parse_node() {
                 [[ "$ch" == "65" ]] && break
                 num_hex+="$ch"
             done
+            # Integers reach (( )) later, where bash would execute a[$(cmd)]
+            local _n; _n=$(hex_to_str "$num_hex")
+            [[ "$_n" =~ ^(0|-?[1-9][0-9]{0,17})$ ]] || return 1
             if (( store )); then
                 BENC_TYPE["$skey"]="i"
                 BENC_VAL["$skey"]="$(hex_to_str "$num_hex")"
@@ -862,9 +867,10 @@ parse_magnet_uri() {
     INFO_HASH_V2=""
     TORRENT_NAME="magnet_download"
 
-    local IFS='&'
     local param k v
-    for param in $qs; do
+    local -a params=()
+    IFS='&' read -r -a params <<< "$qs"
+    for param in "${params[@]}"; do
         k="${param%%=*}"
         v="${param#*=}"
         v=$(urldecode "$v")
@@ -886,9 +892,13 @@ parse_magnet_uri() {
             tr) TRACKERS+=("$v") ;;
             ws) WEBSEEDS+=("$v") ;;
             x.pe) MANUAL_PEERS+=("$v") ;;
+            so) # BEP 53 file selection; an explicit --select wins
+                local n='(0|[1-9][0-9]{0,5})'
+                if [[ -z "$SELECT_FILTER" && "$v" =~ ^$n(-$n)?(,$n(-$n)?)*$ ]]; then
+                    SELECT_FILTER="$v"
+                fi ;;
         esac
     done
-    unset IFS
 
     if [[ -n "$INFO_HASH_V1" && -n "$INFO_HASH_V2" ]]; then
         TORRENT_VERSION="hybrid"
@@ -1103,6 +1113,16 @@ load_torrent() {
             log_err "Torrent has neither info.length nor info.files"; return 1
         fi
     fi
+
+    # Compute real payload size & file count excluding BEP 47 virtual .pad files
+    REAL_TOTAL_LENGTH=0; REAL_NUM_FILES=0
+    local _ri
+    for (( _ri = 0; _ri < NUM_FILES; _ri++ )); do
+        if (( ! FILE_IS_PAD[_ri] )); then
+            REAL_TOTAL_LENGTH=$(( REAL_TOTAL_LENGTH + FILE_LENGTHS[_ri] ))
+            REAL_NUM_FILES=$(( REAL_NUM_FILES + 1 ))
+        fi
+    done
 
     # Apply --select file filter
     apply_file_selection
@@ -1594,6 +1614,7 @@ resume_try_load() {
     local tag a b c have_line="" valid=1 checked_files=0
     while read -r tag a b c; do
         if [[ "$tag" == "FILE" ]]; then
+            [[ "$a" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { valid=0; break; }
             [[ ! -f "${FILE_PATHS[a]:-}" ]] && { valid=0; break; }
             local cur_sz cur_mt
             read -r cur_sz cur_mt < <(stat -c '%s %Y' "${FILE_PATHS[a]}" 2>/dev/null || echo "0 0")
@@ -1732,6 +1753,76 @@ decode_chunked_hex() {
     printf '%s' "$out"
 }
 
+# ==============================================================================
+# Network guards: endpoint validation and proxy / interface (fail-closed)
+# ==============================================================================
+# Hosts and ports come from torrents, trackers and peers, and end up in socat
+# address strings, where ",", "!!" and ":" have a meaning.
+valid_endpoint() {
+    local h="$1" p="$2"
+    h="${h#\[}"; h="${h%\]}"
+    [[ "$h" =~ ^[A-Za-z0-9._-]+$ || "$h" =~ ^[0-9A-Fa-f.]*:[0-9A-Fa-f:.]+$ ]] || return 1
+    [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( p <= 65535 ))
+}
+
+privacy_on() { [[ -n "$PROXY_URL$BIND_IFACE" ]]; }
+
+apply_privacy_mode() {
+    privacy_on || return 0
+    (( HAS_SOCAT )) || { log_err "--proxy/--interface requires socat"; exit 1; }
+    if [[ -n "$PROXY_URL" && ! "$PROXY_URL" =~ ^(socks5://[A-Za-z0-9._-]+:[0-9]+|http://[A-Za-z0-9._-]+(:[0-9]+)?)$ ]]; then
+        log_err "Unsupported --proxy URL (use socks5://host:port or http://host[:port], no user:pass)"; exit 1
+    fi
+    if [[ -n "$BIND_IFACE" && ! "$BIND_IFACE" =~ ^[A-Za-z0-9._@-]+$ ]]; then
+        log_err "Invalid --interface name"; exit 1
+    fi
+    # Nothing that cannot be routed through the proxy/interface may run
+    ENABLE_DHT=0; ENABLE_LSD=0; ENABLE_UPNP=0; ENABLE_NATPMP=0
+    ENABLE_UTP=0; UTP_ONLY=0; LISTEN_ENABLED=0
+}
+
+# http_get HOST PORT IS_TLS PATH EXTRA_HEADERS OUT_FILE TIMEOUT
+http_get() {
+    local host="${1#\[}" port="$2" tls="$3" path="$4" extra="$5" out="$6" tmo="$7"
+    host="${host%\]}"
+    valid_endpoint "$host" "$port" || { log_dbg "Rejected endpoint: $1:$port"; return 1; }
+    [[ "$path" == *[[:space:][:cntrl:]]* ]] && return 1
+    local shost="$host"; [[ "$host" == *:* ]] && shost="[$host]"
+    local req target="" bind=""
+    printf -v req 'GET %s HTTP/1.1\r\nHost: %s:%s\r\n%sUser-Agent: SHaring/%s\r\nAccept: */*\r\nConnection: close\r\n\r\n' \
+        "$path" "$shost" "$port" "$extra" "$VERSION"
+    [[ -n "$BIND_IFACE" ]] && bind=",so-bindtodevice=${BIND_IFACE}"
+
+    if [[ -n "$PROXY_URL" ]]; then
+        (( tls )) && { log_warn "HTTPS via --proxy is not supported, skipped: $host"; return 1; }
+        if [[ "$PROXY_URL" == socks5://* ]]; then
+            target="SOCKS5-CONNECT:${PROXY_URL#socks5://}:${shost}:${port}${bind}"
+        else
+            local pr="${PROXY_URL#http://}" pp=8080
+            [[ "$pr" == *:* ]] && pp="${pr##*:}"
+            target="PROXY:${pr%:*}:${shost}:${port},proxyport=${pp}${bind}"
+        fi
+    elif (( tls )); then
+        local sni=""; [[ ! "$host" =~ ^([0-9.]+|.*:.*)$ ]] && sni=",snihost=$host"
+        if (( HAS_SOCAT )); then
+            target="OPENSSL:${shost}:${port},verify=$(( TLS_INSECURE ? 0 : 1 ))${sni}${bind}"
+        else
+            local -a v=(); (( TLS_INSECURE )) || v=(-verify_return_error)
+            printf '%s' "$req" | timeout "$tmo" openssl s_client -quiet -ign_eof "${v[@]}" \
+                -servername "$host" -connect "${shost}:${port}" 2>/dev/null > "$out"
+        fi
+    elif [[ -n "$bind" ]]; then
+        target="TCP:${shost}:${port}${bind}"
+    else
+        timeout "$tmo" bash -c 'exec 3<>"/dev/tcp/$1/$2" || exit 1; printf "%s" "$3" >&3; cat <&3 > "$4"' \
+            _ "$host" "$port" "$req" "$out" 2>/dev/null
+    fi
+    if [[ -n "$target" ]]; then
+        printf '%s' "$req" | timeout "$tmo" socat -t "$tmo" - "$target" 2>/dev/null > "$out"
+    fi
+    [[ -s "$out" ]]
+}
+
 tracker_announce_http() {
     local url="$1" event="${2:-started}" downloaded="${3:-0}" uploaded="${4:-0}" left="${5:-$TOTAL_LENGTH}" redirects="${6:-0}"
     (( redirects > 3 )) && return 1
@@ -1767,36 +1858,7 @@ tracker_announce_http() {
     local resp_file="$WORKDIR/tr_http_${BASHPID}.bin"
     local peers_tmp="$WORKDIR/tr_peers_${BASHPID}.txt"
 
-    if (( is_https )); then
-        timeout 12 bash -c '
-            req=$(printf "GET %s HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: SHaring/%s\r\nAccept: */*\r\nConnection: close\r\n\r\n" "$3" "$1" "$2" "$4")
-            sni_opt=""; [[ ! "$1" =~ ^[0-9.:a-fA-F]+$ ]] && sni_opt=",snihost=$1"
-            if command -v socat >/dev/null 2>&1; then
-                if (( $6 )); then
-                    printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=0${sni_opt}" 2>/dev/null > "$5"
-                else
-                    printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=1${sni_opt}" 2>/dev/null > "$5"
-                fi
-            else
-                if (( $6 )); then
-                    printf "%s" "$req" | openssl s_client -quiet -ign_eof -servername "$1" -connect "$1:$2" 2>/dev/null > "$5"
-                else
-                    printf "%s" "$req" | openssl s_client -quiet -ign_eof -verify_return_error -servername "$1" -connect "$1:$2" 2>/dev/null > "$5"
-                fi
-            fi
-        ' _ "$host" "$port" "$query" "$VERSION" "$resp_file" "$TLS_INSECURE" 2>/dev/null || true
-        [[ ! -s "$resp_file" ]] && { rm -f "$resp_file"; return 1; }
-    else
-        if ! timeout 10 bash -c '
-            exec 3<>"/dev/tcp/$1/$2" 2>/dev/null || exit 1
-            printf "GET %s HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: SHaring/%s\r\nAccept: */*\r\nConnection: close\r\n\r\n" \
-                "$3" "$1" "$2" "$4" >&3
-            cat <&3 > "$5"
-            exec 3<&- 3>&-
-        ' _ "$host" "$port" "$query" "$VERSION" "$resp_file" 2>/dev/null; then
-            rm -f "$resp_file"; return 1
-        fi
-    fi
+    http_get "$host" "$port" "$is_https" "$query" "" "$resp_file" 12 || { rm -f "$resp_file"; return 1; }
 
     local resp_hex
     resp_hex=$(bin_to_hex < "$resp_file")
@@ -1867,6 +1929,9 @@ tracker_announce_udp() {
     local host="${hostport%:*}"
     local port="${hostport##*:}"
     [[ -z "$host" || -z "$port" || "$host" == "$port" ]] && return 1
+    privacy_on && { log_dbg "UDP tracker skipped (--proxy/--interface): $host"; return 1; }
+    host="${host#\[}"; host="${host%\]}"
+    valid_endpoint "$host" "$port" || return 1
 
     local event_id=0
     case "$event" in completed) event_id=1 ;; started) event_id=2 ;; stopped) event_id=3 ;; esac
@@ -2016,6 +2081,7 @@ dht_query_node() {
 
 dht_discover_peers() {
     (( ! ENABLE_DHT || TORRENT_PRIVATE )) && return 0
+    privacy_on && return 0
     local hop frontier="$WORKDIR/dht_frontier.txt" next_f="$WORKDIR/dht_next.txt"
     local alive_f="$WORKDIR/dht_alive.txt" peers_out="$WORKDIR/dht_peers.txt"
     local cache_dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/sharing"
@@ -2119,36 +2185,7 @@ http_range_fetch() {
     fi
 
     local raw_resp="$WORKDIR/ws_raw_${BASHPID}.bin"
-    if (( is_https )); then
-        timeout 15 bash -c '
-            req=$(printf "GET %s HTTP/1.1\r\nHost: %s:%s\r\nRange: bytes=%s-%s\r\nUser-Agent: SHaring/%s\r\nConnection: close\r\n\r\n" "$3" "$1" "$2" "$4" "$5" "$6")
-            sni_opt=""; [[ ! "$1" =~ ^[0-9.:a-fA-F]+$ ]] && sni_opt=",snihost=$1"
-            if command -v socat >/dev/null 2>&1; then
-                if (( $8 )); then
-                    printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=0${sni_opt}" 2>/dev/null > "$7"
-                else
-                    printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=1${sni_opt}" 2>/dev/null > "$7"
-                fi
-            else
-                if (( $8 )); then
-                    printf "%s" "$req" | openssl s_client -quiet -ign_eof -servername "$1" -connect "$1:$2" 2>/dev/null > "$7"
-                else
-                    printf "%s" "$req" | openssl s_client -quiet -ign_eof -verify_return_error -servername "$1" -connect "$1:$2" 2>/dev/null > "$7"
-                fi
-            fi
-        ' _ "$host" "$port" "$path" "$r_start" "$r_end" "$VERSION" "$raw_resp" "$TLS_INSECURE" 2>/dev/null || true
-        [[ ! -s "$raw_resp" ]] && { rm -f "$raw_resp"; return 1; }
-    else
-        if ! timeout 15 bash -c '
-            exec 3<>"/dev/tcp/$1/$2" 2>/dev/null || exit 1
-            printf "GET %s HTTP/1.1\r\nHost: %s:%s\r\nRange: bytes=%s-%s\r\nUser-Agent: SHaring/%s\r\nConnection: close\r\n\r\n" \
-                "$3" "$1" "$2" "$4" "$5" "$6" >&3
-            cat <&3 > "$7"
-            exec 3<&- 3>&-
-        ' _ "$host" "$port" "$path" "$r_start" "$r_end" "$VERSION" "$raw_resp" 2>/dev/null; then
-            rm -f "$raw_resp"; return 1
-        fi
-    fi
+    http_get "$host" "$port" "$is_https" "$path" "Range: bytes=${r_start}-${r_end}"$'\r\n' "$raw_resp" 15 || { rm -f "$raw_resp"; return 1; }
 
     # Find \r\n\r\n header boundary using od/head (binary-safe without loading big body into bash!)
     local hdr_chunk hdr_hex sep="0d0a0d0a"
@@ -2949,6 +2986,12 @@ peer_worker() {
     local CRYPTO_MODE=0
     local peer_is_seeder=0 we_are_seeder=0
 
+    # Peer addresses are untrusted (tracker dict peers, magnet x.pe)
+    if (( ! is_incoming )) && ! valid_endpoint "$ip" "$port"; then
+        log_dbg "Rejected peer address: $ip"
+        return 1
+    fi
+
     # Check IP filter & auto-ban before connecting
     if ip_is_blocked "$ip"; then
         log_dbg "Blocked peer $ip (ban/ipfilter)"
@@ -2974,6 +3017,7 @@ peer_worker() {
         rm -f "$piece_tmp" "$blk_tmp" "$WORKDIR/mlen_${my_pid}.bin" "$active_file" "$avail_file" "$info_file" "$hb_file" "$utp_in_fifo" "$utp_out_fifo" "$utp_ready" 2>/dev/null || true
         exec 3<&- 4>&- 2>/dev/null || true
     }
+    # Leave with "exit", not "return", below: the trap needs these locals alive
     trap cleanup_worker EXIT
 
     printf '%d %d\n' "$my_pid" "${EPOCHSECONDS:-0}" > "$active_file"
@@ -3068,25 +3112,30 @@ peer_worker() {
         # Incoming connection via socat: auto-detect Plaintext vs MSE/PE Encrypted Responder!
         exec 3<&0 4>&1 >/dev/null
         local peer_hs=""
+        # --encrypt require/rc4: refuse plaintext (the mux only ever pre-reads plaintext)
+        local plain_ok=1
+        [[ "$ENCRYPT_MODE" == "require" || "$ENCRYPT_MODE" == "rc4" ]] && plain_ok=0
         if [[ -n "$PRE_READ_PEER_HS" ]]; then
+            (( plain_ok )) || exit 1
             # Handshake was already read by --_incoming-mux router
             peer_hs="$PRE_READ_PEER_HS"
-            hex_to_bin "$hs_hex" >&4 2>/dev/null || return 1
+            hex_to_bin "$hs_hex" >&4 2>/dev/null || exit 1
         else
             local first20
-            first20=$(sock_read_raw_hex 20) || return 1
+            first20=$(sock_read_raw_hex 20) || exit 1
             if [[ "$first20" == "13426974546f7272656e742070726f746f636f6c" ]]; then
+                (( plain_ok )) || exit 1
                 local rest48
-                rest48=$(sock_read_raw_hex 48) || return 1
+                rest48=$(sock_read_raw_hex 48) || exit 1
                 peer_hs="${first20}${rest48}"
-                [[ "${peer_hs:56:40}" != "$INFO_HASH_HEX" ]] && return 1
-                hex_to_bin "$hs_hex" >&4 2>/dev/null || return 1
+                [[ "${peer_hs:56:40}" != "$INFO_HASH_HEX" ]] && exit 1
+                hex_to_bin "$hs_hex" >&4 2>/dev/null || exit 1
             else
                 # Incoming MSE/PE encrypted handshake!
-                mse_handshake_responder "$first20" "$hs_hex" || return 1
+                mse_handshake_responder "$first20" "$hs_hex" || exit 1
                 peer_hs="$PEER_HS_RESULT"
-                [[ "${peer_hs:0:40}" != "13426974546f7272656e742070726f746f636f6c" ]] && return 1
-                [[ "${peer_hs:56:40}" != "$INFO_HASH_HEX" ]] && return 1
+                [[ "${peer_hs:0:40}" != "13426974546f7272656e742070726f746f636f6c" ]] && exit 1
+                [[ "${peer_hs:56:40}" != "$INFO_HASH_HEX" ]] && exit 1
                 log_dbg "Incoming MSE/PE session established with $peer (mode=$CRYPTO_MODE)"
             fi
         fi
@@ -3102,7 +3151,7 @@ peer_worker() {
             fi
             if (( ! handshook )); then
                 exec 3<&- 4>&- 2>/dev/null || true
-                if [[ "$ENCRYPT_MODE" == "require" || "$ENCRYPT_MODE" == "rc4" ]]; then return 1; fi
+                if [[ "$ENCRYPT_MODE" == "require" || "$ENCRYPT_MODE" == "rc4" ]]; then exit 1; fi
                 CRYPTO_MODE=0
             fi
         fi
@@ -3128,7 +3177,7 @@ peer_worker() {
                 fi
             fi
         fi
-        (( ! handshook )) && return 1
+        (( ! handshook )) && exit 1
     fi
 
     local peer_b5=$(( 16#${peer_hs:50:2} ))
@@ -3142,7 +3191,7 @@ peer_worker() {
     [[ -n "$utp_pid" ]] && used_utp=1
 
     # Send BEP 10 Extended Handshake if peer supports it
-    (( peer_ext )) && { sock_send_ext_handshake || return 1; }
+    (( peer_ext )) && { sock_send_ext_handshake || exit 1; }
 
     # BEP 52 active HASH_REQUEST client: for v2 magnets missing piece layers, request piece-layer hashes!
     if (( ! metadata_only && peer_v2 )) && [[ "$TORRENT_VERSION" == "2" ]]; then
@@ -3170,16 +3219,16 @@ peer_worker() {
         init_have_now=$(ls -1 "$WORKDIR/pieces/have" 2>/dev/null | wc -l)
         if (( peer_fast && init_have_now == NUM_PIECES && NUM_PIECES > 0 )); then
             we_are_seeder=1
-            sock_send_msg 14 "" || return 1 # HAVE_ALL
+            sock_send_msg 14 "" || exit 1 # HAVE_ALL
             local _hi
             for (( _hi = 0; _hi < NUM_PIECES; _hi++ )); do SENT_HAVE["$_hi"]=1; done
         elif (( peer_fast && init_have_now == 0 )); then
-            sock_send_msg 15 "" || return 1 # HAVE_NONE
+            sock_send_msg 15 "" || exit 1 # HAVE_NONE
         elif (( init_have_now > 0 )); then
             (( NUM_PIECES > 0 && init_have_now >= NUM_PIECES )) && we_are_seeder=1
             local my_bf _hf
             my_bf=$(build_our_bitfield_hex)
-            sock_send_msg 5 "$my_bf" || return 1
+            sock_send_msg 5 "$my_bf" || exit 1
             for _hf in "$WORKDIR"/pieces/have/*; do
                 [[ -f "$_hf" ]] && SENT_HAVE["${_hf##*/}"]=1
             done
@@ -3198,7 +3247,7 @@ peer_worker() {
         (( _eff_mu > 0 )) && _cur_u=$(ls -1 "$WORKDIR/peers/unchoke" 2>/dev/null | wc -l)
         if (( _eff_mu == 0 || _cur_u < _eff_mu )); then
             : > "$WORKDIR/peers/unchoke/$tag" 2>/dev/null || true
-            sock_send_msg 1 "" || return 1
+            sock_send_msg 1 "" || exit 1
             am_choking=0
         fi
     fi
@@ -3957,7 +4006,7 @@ peer_worker() {
                 ;;
         esac
     done
-    return 0
+    exit 0
 }
 
 # ==============================================================================
@@ -4002,7 +4051,8 @@ resolve_magnet_metadata() {
     local p
     for p in $(jobs -p 2>/dev/null); do kill "$p" 2>/dev/null || true; done
     wait 2>/dev/null || true
-    rm -f "$WORKDIR"/peers/active/* 2>/dev/null || true
+    # Metadata-only sessions must not leave their peers in reconnect cooldown
+    rm -f "$WORKDIR"/peers/active/* "$WORKDIR"/peers/cooldown/* 2>/dev/null || true
 
     [[ -f "$WORKDIR/magnet.torrent" ]]
 }
@@ -4182,8 +4232,25 @@ draw_progress() {
 # ==============================================================================
 
 # Self-invoked handler for incoming TCP peers accepted by socat TCP-LISTEN
+# socat EXEC cannot carry paths with spaces, so settings travel through a file
+save_incoming_opts() {
+    local f="$IPFILTER_FILE"
+    [[ -n "$f" ]] && f=$(readlink -f "$f")
+    printf '%s\n' "$ENCRYPT_MODE" "$f" "$BAN_THRESHOLD" "$ENABLE_PEX" "$ENABLE_DHT" \
+        "$MAX_DL_KBS" "$MAX_UL_KBS" > "$1/incoming_opts"
+}
+
+load_incoming_opts() {
+    [[ -f "$1/incoming_opts" ]] || return 1
+    { IFS= read -r ENCRYPT_MODE; IFS= read -r IPFILTER_FILE; IFS= read -r BAN_THRESHOLD
+      IFS= read -r ENABLE_PEX; IFS= read -r ENABLE_DHT; IFS= read -r MAX_DL_KBS
+      IFS= read -r MAX_UL_KBS; } < "$1/incoming_opts"
+    load_ipfilter >/dev/null 2>&1
+}
+
 run_incoming_peer() {
     WORKDIR="$INCOMING_WORKDIR"
+    load_incoming_opts "$WORKDIR" || exit 1
     [[ -f "$WORKDIR/incoming_torrent" ]] && IFS= read -r TORRENT_FILE < "$WORKDIR/incoming_torrent" || TORRENT_FILE="$INCOMING_TORRENT"
     [[ -f "$WORKDIR/incoming_peer_id" ]] && IFS= read -r PEER_ID < "$WORKDIR/incoming_peer_id" || PEER_ID="$INCOMING_PEER_ID"
     [[ -f "$WORKDIR/incoming_outdir" ]]  && IFS= read -r OUT_DIR < "$WORKDIR/incoming_outdir" || true
@@ -4216,6 +4283,7 @@ run_incoming_mux() {
     [[ -z "$matched" ]] && exit 1
 
     WORKDIR="$matched"
+    load_incoming_opts "$MUX_SESSION_DIR" || exit 1
     IFS= read -r TORRENT_FILE < "$matched/torrent_file"
     [[ -f "$MUX_SESSION_DIR/incoming_outdir" ]] && IFS= read -r OUT_DIR < "$MUX_SESSION_DIR/incoming_outdir" || true
     generate_peer_id
@@ -4242,7 +4310,8 @@ start_incoming_listener() {
     printf '%s\n' "$OUT_DIR" > "$WORKDIR/incoming_outdir"
     [[ -n "$SELECT_FILTER" ]] && printf '%s\n' "$SELECT_FILTER" > "$WORKDIR/incoming_select"
     printf '%d\n' "$SEED_AFTER" > "$WORKDIR/seed_mode"
-    local cmd="${WORKDIR}/self.sh --_incoming ${WORKDIR}"
+    save_incoming_opts "$WORKDIR"
+    local cmd="bash ${WORKDIR}/self.sh --_incoming ${WORKDIR}"
     (( ! SEED_AFTER )) && cmd+=" --no-seed"
     (( SUPER_SEED )) && cmd+=" --super-seed"
     (( MAX_UL_KBS > 0 )) && cmd+=" --max-ul ${MAX_UL_KBS}"
@@ -4460,12 +4529,45 @@ start_dht_responder() {
     local self_path
     self_path=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
     ln -sf "$self_path" "$WORKDIR/self.sh"
-    local cmd="${WORKDIR}/self.sh --_dht-handle ${WORKDIR} ${DHT_NODE_ID_HEX} ${INFO_HASH_HEX}"
+    local cmd="bash ${WORKDIR}/self.sh --_dht-handle ${WORKDIR} ${DHT_NODE_ID_HEX} ${INFO_HASH_HEX}"
     log_info "DHT responder (BEP 5): listening on UDP port $LISTEN_PORT (socat)..."
     socat "UDP4-RECVFROM:${LISTEN_PORT},reuseaddr,fork" "EXEC:${cmd}" 2>/dev/null &
 }
 
 # BEP 48: Tracker Scrape (--scrape <file.torrent>)
+# BEP 15 scrape (action 2): prints one result line
+udp_scrape() {
+    local hostport="${1#udp://}"; hostport="${hostport%%/*}"
+    local host="${hostport%:*}" port="${hostport##*:}"
+    host="${host#\[}"; host="${host%\]}"
+    if privacy_on; then
+        printf '  %-45s  SKIPPED (UDP cannot use --proxy/--interface)\n' "$hostport"; return 1
+    fi
+    if [[ "$hostport" != *:* ]] || ! valid_endpoint "$host" "$port"; then
+        printf '  %-45s  INVALID URL\n' "$hostport"; return 1
+    fi
+    local tx out="$WORKDIR/scrape_udp.bin" r=""
+    tx=$(dd if=/dev/urandom bs=4 count=1 2>/dev/null | bin_to_hex)
+    rm -f "$out"
+    timeout 8 bash -c '
+        send() { local h="$1" i o=""; for (( i=0; i<${#h}; i+=2 )); do o+="\\x${h:i:2}"; done; printf "%b" "$o" >&3; }
+        recv() { dd bs=2048 count=1 <&3 2>/dev/null | od -An -tx1 -v | tr -d " \n"; }
+        exec 3<>"/dev/udp/$1/$2" || exit 1
+        send "000004172710198000000000$3"
+        c=$(recv)
+        [[ ${#c} -ge 32 && ${c:0:16} == "00000000$3" ]] || exit 1
+        send "${c:16:16}00000002$3$4"
+        recv > "$5"
+    ' _ "$host" "$port" "$tx" "$INFO_HASH_HEX" "$out" 2>/dev/null
+    [[ -f "$out" ]] && r=$(< "$out")
+    rm -f "$out"
+    if (( ${#r} < 40 )) || [[ "${r:0:16}" != "00000002$tx" ]]; then
+        printf '  %-45s  FAILED\n' "$hostport"; return 1
+    fi
+    printf '  %-45s  seeders: %-6s leechers: %-6s completed: %s\n' "$hostport" \
+        "$(hex_to_int "${r:16:8}")" "$(hex_to_int "${r:32:8}")" "$(hex_to_int "${r:24:8}")"
+}
+
 run_scrape() {
     load_torrent "$TORRENT_INPUT" || return 1
     WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/sharing_scrape.XXXXXX")
@@ -4480,6 +4582,7 @@ run_scrape() {
 
     local tr
     for tr in "${TRACKERS[@]}"; do
+        if [[ "$tr" == udp://* ]]; then udp_scrape "$tr"; continue; fi
         [[ "$tr" != http://* && "$tr" != https://* ]] && continue
         # BEP 48: replace last "/announce" with "/scrape"
         local prefix="${tr%/announce*}"
@@ -4504,25 +4607,8 @@ run_scrape() {
         fi
 
         local rf="$WORKDIR/scrape.bin"
-        if (( is_https )); then
-            timeout 8 bash -c '
-                req=$(printf "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n" "$3" "$1" "$2")
-                sni_opt=""; [[ ! "$1" =~ ^[0-9.:a-fA-F]+$ ]] && sni_opt=",snihost=$1"
-                if command -v socat >/dev/null 2>&1; then
-                    if (( $5 )); then printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=0${sni_opt}" 2>/dev/null > "$4"
-                    else printf "%s" "$req" | socat - "OPENSSL:$1:$2,verify=1${sni_opt}" 2>/dev/null > "$4"; fi
-                else
-                    if (( $5 )); then printf "%s" "$req" | openssl s_client -quiet -ign_eof -servername "$1" -connect "$1:$2" 2>/dev/null > "$4"
-                    else printf "%s" "$req" | openssl s_client -quiet -ign_eof -verify_return_error -servername "$1" -connect "$1:$2" 2>/dev/null > "$4"; fi
-                fi
-            ' _ "$host" "$port" "$path" "$rf" "$TLS_INSECURE" 2>/dev/null || true
-        else
-            timeout 8 bash -c '
-                exec 3<>"/dev/tcp/$1/$2" 2>/dev/null || exit 1
-                printf "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n" "$3" "$1" "$2" >&3
-                cat <&3 > "$4"
-            ' _ "$host" "$port" "$path" "$rf" 2>/dev/null || true
-        fi
+        rm -f "$rf"
+        http_get "$host" "$port" "$is_https" "$path" "" "$rf" 8 || rm -f "$rf"
 
         if [[ ! -s "$rf" ]]; then
             printf '  %-45s  FAILED\n' "$host:$port"
@@ -4665,9 +4751,12 @@ tui_draw() {
 
     local pct10=$(( total > 0 ? have * 1000 / total : 1000 ))
     local pct_w=$(( pct10 / 10 )) pct_f=$(( pct10 % 10 ))
-    local have_bytes=$(( have * PIECE_LENGTH ))
-    (( have_bytes > TOTAL_LENGTH )) && have_bytes=$TOTAL_LENGTH
-    local rem_bytes=$(( TOTAL_LENGTH - have_bytes ))
+    local disp_total=$(( REAL_TOTAL_LENGTH > 0 ? REAL_TOTAL_LENGTH : TOTAL_LENGTH ))
+    local disp_have=$(( total > 0 ? disp_total * have / total : disp_total ))
+    (( disp_have > disp_total )) && disp_have=$disp_total
+    local wire_have=$(( have * PIECE_LENGTH ))
+    (( wire_have > TOTAL_LENGTH )) && wire_have=$TOTAL_LENGTH
+    local rem_bytes=$(( TOTAL_LENGTH - wire_have ))
     local eta_s=-1
     (( dl_spd > 0 )) && eta_s=$(( rem_bytes / dl_spd ))
 
@@ -4730,7 +4819,7 @@ tui_draw() {
     tui_row $(( row++ )) "$_ln"
 
     printf -v _ln '%s%s%s %sSize:%s %s / %s   %sETA:%s %s%s%s   %sPeers:%s %s%d%s active / %d known / %s%d%s banned' \
-        "$C_BOX" "$G_V" "$C_RST" "$C_DIM" "$C_RST" "$(format_bytes "$have_bytes")" "$(format_bytes "$TOTAL_LENGTH")" \
+        "$C_BOX" "$G_V" "$C_RST" "$C_DIM" "$C_RST" "$(format_bytes "$disp_have")" "$(format_bytes "$disp_total")" \
         "$C_YEL" "$C_RST" "$C_BOLD$C_YEL" "$(format_eta "$eta_s")" "$C_RST" \
         "$C_DIM" "$C_RST" "$C_GRN_B" "$active_p" "$C_RST" "$known_cnt" "$C_RED" "$banned_cnt" "$C_RST"
     tui_row $(( row++ )) "$_ln"
@@ -5618,7 +5707,7 @@ tui_exec_cmd() {
             tui_cmd_set_msg "Piece verification started in background" ;;
         info)
             TUI_TAB=3
-            log_info "Torrent: $TORRENT_NAME | v$TORRENT_VERSION | $(format_bytes "$TOTAL_LENGTH") | $NUM_PIECES pcs x $(format_bytes "$PIECE_LENGTH")"
+            log_info "Torrent: $TORRENT_NAME | v$TORRENT_VERSION | $(format_bytes "${REAL_TOTAL_LENGTH:-$TOTAL_LENGTH}") | $NUM_PIECES pcs x $(format_bytes "$PIECE_LENGTH")"
             [[ -n "$INFO_HASH_V1" ]] && log_info "Hash v1: $INFO_HASH_V1"
             [[ -n "$INFO_HASH_V2" ]] && log_info "Hash v2: $INFO_HASH_V2"
             log_info "Trackers: ${#TRACKERS[@]} | WebSeeds: ${#WEBSEEDS[@]} | Files: $NUM_FILES | Out: $OUT_DIR"
@@ -5765,7 +5854,7 @@ run_download() {
     log_info "Torrent:  $TORRENT_NAME (BitTorrent v$TORRENT_VERSION)"
     [[ -n "$INFO_HASH_V1" ]] && log_info "Hash v1:  $INFO_HASH_V1"
     [[ -n "$INFO_HASH_V2" ]] && log_info "Hash v2:  $INFO_HASH_V2"
-    log_info "Size:     $(format_bytes "$TOTAL_LENGTH") ($WANTED_PIECES/$NUM_PIECES wanted pcs x $(format_bytes "$PIECE_LENGTH"), $NUM_FILES file(s))"
+    log_info "Size:     $(format_bytes "${REAL_TOTAL_LENGTH:-$TOTAL_LENGTH}") ($WANTED_PIECES/$NUM_PIECES wanted pcs x $(format_bytes "$PIECE_LENGTH"), ${REAL_NUM_FILES:-$NUM_FILES} file(s))"
     log_info "Engine:   $THREADS threads | max $MAX_PEERS peers | enc:$ENCRYPT_MODE | DHT:$ENABLE_DHT PEX:$ENABLE_PEX LSD:$ENABLE_LSD | WebSeeds:${#WEBSEEDS[@]} | socat:$HAS_SOCAT openssl:$HAS_OPENSSL"
 
     if [[ -n "$JOB_DIR" ]]; then
@@ -5902,8 +5991,9 @@ run_download() {
             fi
             # Check --seed-ratio and --seed-time limits
             local seed_limit_hit=0
-            if (( SEED_RATIO_MILLE > 0 && TOTAL_LENGTH > 0 )); then
-                local cur_ratio_mille=$(( cur_ul * 1000 / TOTAL_LENGTH ))
+            local ratio_base=$(( REAL_TOTAL_LENGTH > 0 ? REAL_TOTAL_LENGTH : TOTAL_LENGTH ))
+            if (( SEED_RATIO_MILLE > 0 && ratio_base > 0 )); then
+                local cur_ratio_mille=$(( cur_ul * 1000 / ratio_base ))
                 if (( cur_ratio_mille >= SEED_RATIO_MILLE )); then
                     log_ok "Seed ratio limit reached ($(printf '%d.%02d' "$(( cur_ratio_mille / 1000 ))" "$(( (cur_ratio_mille % 1000) / 10 ))")), stopping."
                     seed_limit_hit=1
@@ -6138,7 +6228,8 @@ run_multi_session() {
     if (( LISTEN_ENABLED && HAS_SOCAT )); then
         ln -sf "$self_path" "$SESSION_DIR/self.sh"
         printf '%s\n' "$OUT_DIR" > "$SESSION_DIR/incoming_outdir"
-        local mux_cmd="${SESSION_DIR}/self.sh --_incoming-mux ${SESSION_DIR}"
+        save_incoming_opts "$SESSION_DIR"
+        local mux_cmd="bash ${SESSION_DIR}/self.sh --_incoming-mux ${SESSION_DIR}"
         (( ! SEED_AFTER )) && mux_cmd+=" --no-seed"
         (( SUPER_SEED )) && mux_cmd+=" --super-seed"
         (( MAX_UL_KBS > 0 )) && mux_cmd+=" --max-ul ${MAX_UL_KBS}"
@@ -6573,7 +6664,12 @@ run_info() {
     printf 'Version:       BitTorrent v%s\n' "$TORRENT_VERSION"
     [[ -n "$INFO_HASH_V1" ]] && printf 'Info Hash v1:  %s\n' "$INFO_HASH_V1"
     [[ -n "$INFO_HASH_V2" ]] && printf 'Info Hash v2:  %s\n' "$INFO_HASH_V2"
-    printf 'Total Size:    %s (%d bytes)\n' "$(format_bytes "$TOTAL_LENGTH")" "$TOTAL_LENGTH"
+    printf 'Total Size:    %s (%d bytes)' "$(format_bytes "$REAL_TOTAL_LENGTH")" "$REAL_TOTAL_LENGTH"
+    if (( TOTAL_LENGTH > REAL_TOTAL_LENGTH )); then
+        printf ' [+ %s BEP 47 padding]\n' "$(format_bytes "$(( TOTAL_LENGTH - REAL_TOTAL_LENGTH ))")"
+    else
+        printf '\n'
+    fi
     printf 'Piece Length:  %s (%d bytes)\n' "$(format_bytes "$PIECE_LENGTH")" "$PIECE_LENGTH"
     printf 'Pieces:        %d\n' "$NUM_PIECES"
     printf 'Private:       %s\n' "$( (( TORRENT_PRIVATE )) && echo yes || echo no )"
@@ -6593,7 +6689,7 @@ run_info() {
         for ws in "${WEBSEEDS[@]}"; do printf '  - %s\n' "$ws"; done
     fi
 
-    printf 'Files (%d):\n' "$NUM_FILES"
+    printf 'Files (%d):\n' "${REAL_NUM_FILES:-$NUM_FILES}"
     local i
     for (( i = 0; i < NUM_FILES; i++ )); do
         (( FILE_IS_PAD[i] )) && continue
@@ -6915,8 +7011,8 @@ Options:
   --upnp / --no-nat        UPnP IGD + NAT-PMP port forwarding (default: on)
   --utp                    Enable uTP (BEP 29) fallback over /dev/udp + \$EPOCHREALTIME
   --utp-only               Force uTP transport only (BEP 29)
-  --proxy URL              Route peers via socks5://host:port or http://host:port (socat)
-  --interface IFACE        Bind peer sockets to network interface / VPN kill-switch (socat)
+  --proxy URL              Route TCP via socks5://host:port or http://host:port; disables UDP & listening
+  --interface IFACE        Bind TCP to interface (socat); disables UDP & listening. DNS not covered
   --ipfilter FILE          Block IP ranges from eMule/qBit ipfilter.dat file
   --ban-threshold N        Auto-ban peer IP after N bad hashes (default: $BAN_THRESHOLD, 0=off)
   --no-resume              Disable fast-resume (.resume cache file)
@@ -7056,6 +7152,8 @@ main() {
             *)               TORRENT_INPUTS+=("$1"); TORRENT_INPUT="$1"; shift ;;
         esac
     done
+
+    apply_privacy_mode
 
     case "$MODE" in
         info)          [[ -z "$TORRENT_INPUT" ]] && { log_err "Missing .torrent file"; exit 1; }; run_info ;;
